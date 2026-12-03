@@ -1,0 +1,185 @@
+name: Build and deploy Apple app to AKS
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "app/**"
+      - "Dockerfile"
+      - "k8s/**"
+      - ".github/workflows/deploy-apple.yml"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  actions: read
+
+concurrency:
+  group: apple-aks-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+  AKS_NAME: ${{ vars.AKS_NAME }}
+  ACR_NAME: ${{ vars.ACR_NAME }}
+  IMAGE_NAME: apple-web
+
+jobs:
+  build-and-deploy:
+    name: Build image and deploy to AKS
+    runs-on: ubuntu-latest
+
+    steps:
+      # Step 1: Checkout source code
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      # Step 2: Authenticate to Azure using GitHub OIDC
+      - name: Sign in to Azure using GitHub OIDC
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # Step 3: Verify Azure resources
+      - name: Verify Azure subscription and resources
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking Azure subscription..."
+          az account show --output table
+
+          echo "Checking Azure Container Registry..."
+          az acr show \
+            --name "$ACR_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "{Name:name, LoginServer:loginServer, State:provisioningState}" \
+            --output table
+
+          echo "Checking AKS cluster..."
+          az aks show \
+            --name "$AKS_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "{Name:name, State:provisioningState}" \
+            --output table
+
+      # Step 4: Authenticate to Azure Container Registry
+      - name: Sign in to Azure Container Registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          az acr login --name "$ACR_NAME"
+
+      # Step 5: Build and push Docker image
+      - name: Build and push Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ACR_LOGIN_SERVER="$(az acr show \
+            --name "$ACR_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query loginServer \
+            --output tsv)"
+
+          IMAGE="${ACR_LOGIN_SERVER}/${IMAGE_NAME}:${GITHUB_SHA}"
+
+          echo "Building Docker image: $IMAGE"
+
+          docker build --pull --tag "$IMAGE" .
+
+          echo "Pushing Docker image to ACR..."
+          docker push "$IMAGE"
+
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+          echo "Published image: $IMAGE"
+
+      # Step 6: Install kubectl
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v5
+        with:
+          version: latest
+
+      # Step 7: Install kubelogin
+      - name: Install kubelogin
+        uses: azure/use-kubelogin@v1
+        with:
+          kubelogin-version: latest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # Step 8: Connect to AKS using non-admin credentials
+      - name: Get non-admin AKS context using kubelogin
+        uses: azure/aks-set-context@v5
+        with:
+          resource-group: ${{ env.AZURE_RESOURCE_GROUP }}
+          cluster-name: ${{ env.AKS_NAME }}
+          admin: "false"
+          use-kubelogin: "true"
+
+      # Step 9: Deploy updated application
+      - name: Deploy updated application
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Deploying image: $IMAGE"
+
+          sed "s|__IMAGE__|${IMAGE}|g" k8s/deployment.yaml \
+            | kubectl apply -f -
+
+          kubectl apply -f k8s/service.yaml
+
+          echo "Waiting for deployment rollout..."
+
+          kubectl rollout status deployment/apple-web \
+            --namespace default \
+            --timeout=240s
+
+          echo "Deployment status:"
+          kubectl get deployment,pods,service \
+            -l app=apple-web \
+            --namespace default
+
+      # Step 10: Display application endpoint
+      - name: Report application endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXTERNAL_IP=""
+
+          echo "Waiting for LoadBalancer external IP..."
+
+          for attempt in {1..24}; do
+            EXTERNAL_IP="$(kubectl get service apple-web \
+              --namespace default \
+              --output jsonpath='{.status.loadBalancer.ingress[0].ip}' \
+              2>/dev/null || true)"
+
+            if [[ -n "$EXTERNAL_IP" ]]; then
+              break
+            fi
+
+            sleep 10
+          done
+
+          if [[ -n "$EXTERNAL_IP" ]]; then
+            echo "### Apple application" >> "$GITHUB_STEP_SUMMARY"
+            echo "Application URL: http://${EXTERNAL_IP}" >> "$GITHUB_STEP_SUMMARY"
+            echo "External IP: ${EXTERNAL_IP}" >> "$GITHUB_STEP_SUMMARY"
+
+            echo "Application URL: http://${EXTERNAL_IP}"
+          else
+            echo "The deployment rollout completed, but the LoadBalancer IP is still pending." \
+              >> "$GITHUB_STEP_SUMMARY"
+
+            echo "Check the service using:"
+            echo "kubectl get service apple-web --namespace default"
+          fi

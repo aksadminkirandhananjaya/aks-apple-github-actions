@@ -1,0 +1,28 @@
+# Terraform working directory
+**/.terraform/
+
+# Terraform state files
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+
+# Terraform plan files
+*.tfplan
+tfplan
+
+# Terraform crash logs
+crash.log
+crash.*.log
+
+# Local Terraform values
+**/terraform.tfvars
+**/*.auto.tfvars
+!**/terraform.tfvars.example
+
+# Keep provider dependency lock file in Git
+# .terraform.lock.hcl
+
+# Local tooling
+.DS_Store
+.idea/
+.vscode/
